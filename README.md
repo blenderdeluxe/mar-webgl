@@ -1,18 +1,26 @@
 # Mar WebGL
 
-Escena de mar + cielo + nubes en un solo HTML (WebGL2, sin librerías).
+Escena de mar + cielo + nubes volumétricas en tiempo real.
+Un solo HTML, WebGL2, sin librerías ni assets externos.
 
-## Contenido
-- index.html        — escena completa (cielo analítico, nubes, mar, UI con slider de hora)
-- pano_*.webp       — 4 panoramas de nubes (7:00, 13:00, 18:12, 23:00), volumétricos
-                      horneados offline (raymarch perlin-worley con auto-sombra)
-- bake/bake_clouds.py — el horneador en numpy (CPU). Uso:
-                      python3 bake_clouds.py <ancho> <alto> <hora> <salida.png> <pasos>
-
-## Cómo correr
-Necesita servirse por HTTP (no file://) para cargar las texturas:
-
+## Correr
     python3 -m http.server 8445
     # abrir http://localhost:8445/
 
-Controles: arrastrar = mirar, rueda/pinza = zoom, slider = hora del día.
+## Controles
+- Arrastrar: girar la cámara
+- Rueda / pinza: zoom (FOV)
+- Slider: hora del día (0–24 h)
+- Selector: calidad (pasos de raymarch: 24 / 42 / 64 / 96)
+
+## Técnica
+- Nubes: raymarch volumétrico en el fragment shader sobre una textura 3D de ruido
+  (96³, R8, generada en JS al inicio); sombras internas por 5 muestras hacia la luz,
+  Beer-Lambert y dispersión con fase.
+- Cielo: modelo analítico (gradiente + glow solar + luna + estrellas).
+- Océano: altura por suma de senos + fbm, normal por diferencias finitas, Fresnel,
+  reflejo del cielo/nubes, destello solar y espuma.
+- Post: ACES + gamma 2.2 + dithering.
+
+La versión anterior con nubes horneadas offline (panoramas) vive en la rama
+`nubes-volumetricas`.
