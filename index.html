@@ -486,7 +486,8 @@
     };
     img.src = PANO_FILES[i];
   }
-  for (var pi = 0; pi < PANO_FILES.length; pi++) loadPano(pi);
+  var NUBES_VOLUMETRICAS = false;
+  if (NUBES_VOLUMETRICAS) for (var pi = 0; pi < PANO_FILES.length; pi++) loadPano(pi);
   function panoWeights(h) {
     var n = PANO_HOURS.length, i;
     if (h < PANO_HOURS[0]) {
