@@ -1,0 +1,775 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#7ea5cf">
+<title>mar</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;width:100%;overflow:hidden;touch-action:none;-webkit-user-select:none;user-select:none;background:#000}
+  canvas{display:block;width:100vw;height:100vh;height:100dvh;touch-action:none}
+  #ui{position:fixed;left:50%;bottom:calc(14px + env(safe-area-inset-bottom));transform:translateX(-50%);
+      display:flex;align-items:center;gap:10px;padding:9px 15px;border-radius:999px;z-index:10;
+      background:rgba(8,18,30,.38);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);
+      color:#eef5fb;font:500 13px -apple-system,system-ui,"Segoe UI",sans-serif;letter-spacing:.03em;
+      box-shadow:0 2px 14px rgba(0,0,0,.22);touch-action:manipulation}
+  #hora{min-width:44px;text-align:right;font-variant-numeric:tabular-nums}
+  #tiempo{-webkit-appearance:none;appearance:none;width:150px;height:22px;background:transparent;margin:0;outline:none}
+  #tiempo::-webkit-slider-runnable-track{height:3px;border-radius:2px;background:rgba(255,255,255,.42)}
+  #tiempo::-webkit-slider-thumb{-webkit-appearance:none;width:17px;height:17px;border-radius:50%;background:#fff;margin-top:-7px;box-shadow:0 1px 5px rgba(0,0,0,.45)}
+  #tiempo::-moz-range-track{height:3px;border-radius:2px;background:rgba(255,255,255,.42)}
+  #tiempo::-moz-range-thumb{width:17px;height:17px;border:none;border-radius:50%;background:#fff}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui"><span id="hora">13:00</span><input id="tiempo" type="range" min="0" max="24" step="0.05" value="13"></div>
+<script>
+(function () {
+  'use strict';
+  var canvas = document.getElementById('c');
+  var gl = canvas.getContext('webgl2', { antialias: true, alpha: false, powerPreference: 'high-performance' });
+  if (!gl) { document.getElementById('ui').style.display = 'none'; return; }
+
+  // ===================== GLSL común: cielo analítico =====================
+  var skyGLSL = [
+    'const float PI = 3.14159265;',
+    'vec3 skyBase(vec3 d){',
+    '  float e = clamp(d.y, 0.0, 1.0);',
+    '  vec3 c = mix(uHorizon, uZenith, pow(e, 0.42));',
+    '  c = mix(c, uHorizon, exp(-e * 26.0) * 0.40);',
+    '  float mu = max(dot(d, uSunDir), 0.0);',
+    '  c += uSunTint * (0.10 * pow(mu, 6.0) + 0.28 * pow(mu, 48.0) + 0.85 * pow(mu, 500.0));',
+    '  c += uLowSun * uSunTint * (pow(mu, 4.0) * 0.38 + pow(mu, 30.0) * 0.95);',
+    '  c += uSunFace * smoothstep(0.999985, 0.999996, dot(d, uSunDir));',
+    '  float mm = max(dot(d, uMoonDir), 0.0);',
+    '  c += uMoonTint * (0.06 * pow(mm, 24.0) + 0.30 * pow(mm, 800.0));',
+    '  c += uMoonTint * 6.0 * smoothstep(0.99990, 0.99997, dot(d, uMoonDir));',
+    '  return c;',
+    '}',
+    'vec3 aces(vec3 x){',
+    '  const float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;',
+    '  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);',
+    '}'
+  ].join('\n');
+
+  var envUniforms = [
+    'uniform vec3 uCamPos;',
+    'uniform vec3 uSunDir;',
+    'uniform vec3 uSunTint;',
+    'uniform vec3 uSunFace;',
+    'uniform vec3 uMoonDir;',
+    'uniform vec3 uMoonTint;',
+    'uniform vec3 uZenith;',
+    'uniform vec3 uHorizon;',
+    'uniform float uNightF;',
+    'uniform float uLowSun;',
+    'uniform float uTime;'
+  ].join('\n');
+
+  var fullscreenVs = [
+    '#version 300 es',
+    'precision highp float;',
+    'out vec2 vUv;',
+    'void main(){',
+    '  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));',
+    '  vUv = p * 2.0 - 1.0;',
+    '  gl_Position = vec4(vUv, 0.0, 1.0);',
+    '}'
+  ].join('\n');
+
+  // ===================== cielo (gradiente + estrellas) =====================
+  var skyFsSrc = [
+    '#version 300 es',
+    'precision highp float;',
+    'in vec2 vUv;',
+    envUniforms,
+    'uniform vec3 uRight;',
+    'uniform vec3 uUp;',
+    'uniform vec3 uFwd;',
+    'uniform vec2 uTan;',
+    'out vec4 fragColor;',
+    skyGLSL,
+    '',
+    'float stars(vec3 d){',
+    '  vec3 p = d * 260.0;',
+    '  vec3 id = floor(p);',
+    '  vec3 f = fract(p) - 0.5;',
+    '  float h = fract(sin(dot(id, vec3(12.9898, 78.233, 37.719))) * 43758.5453);',
+    '  float lum = smoothstep(0.9945, 1.0, h);',
+    '  float core = 1.0 - smoothstep(0.0, 0.30, length(f));',
+    '  return lum * core;',
+    '}',
+    '',
+    'void main(){',
+    '  vec3 rd = normalize(uFwd + uRight * (vUv.x * uTan.x) + uUp * (vUv.y * uTan.y));',
+    '  vec3 c = skyBase(rd);',
+    '  if (uNightF > 0.01) {',
+    '    c += vec3(0.78, 0.85, 1.0) * stars(rd) * 1.7 * uNightF;',
+    '    c += vec3(0.78, 0.85, 1.0) * stars(rd * 1.73 + 3.7) * 0.9 * uNightF;',
+    '  }',
+    '  fragColor = vec4(pow(aces(c), vec3(1.0 / 2.2)), 1.0);',
+    '}'
+  ].join('\n');
+
+  // composición del panorama de nubes (volumétrico horneado offline) sobre el cielo
+  var compFsSrc = [
+    '#version 300 es',
+    'precision highp float;',
+    'in vec2 vUv;',
+    'uniform vec3 uRight;',
+    'uniform vec3 uUp;',
+    'uniform vec3 uFwd;',
+    'uniform vec2 uTan;',
+    'uniform sampler2D uPanoA;',
+    'uniform sampler2D uPanoB;',
+    'uniform float uMix;',
+    'uniform float uElMax;',
+    'uniform vec3 uHazeLin;',
+    'vec3 aces3(vec3 x){ return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }',
+    'out vec4 fragColor;',
+    'void main(){',
+    '  vec3 rd = normalize(uFwd + uRight * (vUv.x * uTan.x) + uUp * (vUv.y * uTan.y));',
+    '  if (rd.y <= 0.0005) { fragColor = vec4(0.0); return; }',
+    '  float el = asin(clamp(rd.y, -1.0, 1.0));',
+    '  if (el > uElMax) { fragColor = vec4(0.0); return; }',
+    '  float az = atan(rd.x, -rd.z);',
+    '  vec2 uv = vec2(az * 0.15915494 + 0.5, el / uElMax);',
+    '  vec4 a = texture(uPanoA, uv);',
+    '  vec4 b = texture(uPanoB, uv);',
+    '  vec4 c = mix(a, b, uMix);',
+    '  vec3 hzc = pow(aces3(uHazeLin), vec3(1.0 / 2.2));',
+    '  float hz = 1.0 - smoothstep(0.008, 0.075, rd.y);',
+    '  c.rgb = mix(c.rgb, hzc, hz * 0.85);',
+    '  c.a *= smoothstep(0.002, 0.035, rd.y);',
+    '  c.rgb = pow(c.rgb, vec3(0.92)) * 1.04;',
+    '  fragColor = c;',
+    '}'
+  ].join('\n');
+
+  // ===================== agua =====================
+  var vsSrc = [
+    '#version 300 es',
+    'precision highp float;',
+    'in vec3 position;',
+    'uniform mat4 uViewProj;',
+    'uniform vec3 uCamPos;',
+    'uniform float uTime;',
+    'out vec3 wp;',
+    'out vec3 wind;',
+    'void main(){',
+    '  vec2 p = position.xz + floor(uCamPos.xz / 0.229) * 0.229;',
+    '  float t = uTime;',
+    '  float dist = length(position.xz);',
+    '  vec2 swell = vec2(0.356, 0.232), wave = vec2(0.513, 0.596), crossSea = vec2(-0.326, 0.650);',
+    '  vec3 phase = vec3(dot(p, swell) - t * 1.787, dot(p, wave) - t * 2.350, dot(p, crossSea) + t * 2.180);',
+    '  vec3 amplitude = vec3(0.089, 0.049, 0.028);',
+    '  float fade = 1.0 - smoothstep(27.0, 148.0, dist);',
+    '  float y = dot(amplitude, sin(phase));',
+    '  vec3 delta = amplitude * cos(phase);',
+    '  vec2 normal = -(swell * delta.x + wave * delta.y + crossSea * delta.z);',
+    '  wind = vec3(normal * fade, y);',
+    '  wp = vec3(p.x, position.y + y * fade, p.y);',
+    '  gl_Position = uViewProj * vec4(wp, 1.0);',
+    '}'
+  ].join('\n');
+
+  var fsSrc = [
+    '#version 300 es',
+    'precision highp float;',
+    'in vec3 wp;',
+    'in vec3 wind;',
+    envUniforms,
+    'uniform sampler2D ripples;',
+    'uniform vec3 uDeep;',
+    'uniform vec3 uScatter;',
+    'out vec4 fragColor;',
+    skyGLSL,
+    '',
+    'void main(){',
+    '  vec2 p = wp.xz;',
+    '  vec3 ray = uCamPos - wp;',
+    '  float range = length(ray);',
+    '  vec3 eye = ray / range;',
+    '  float t = uTime;',
+    '  mat2 rot = mat2(0.826, 0.563, -0.563, 0.826);',
+    '  mat2 turn = mat2(0.492, -0.871, 0.871, 0.492);',
+    '  vec4 samples0 = texture(ripples, p * 0.021 + vec2(-0.016, -0.024) * t) - 0.5;',
+    '  vec4 samples1 = texture(ripples, rot * p * 0.082 + vec2(0.015, -0.064) * t) - 0.5;',
+    '  vec4 samples2 = texture(ripples, turn * p * 0.317 + vec2(0.045, -0.061) * t) - 0.5;',
+    '  vec4 fine = texture(ripples, rot * p * 1.27 + vec2(0.041, -0.131) * t) - 0.5;',
+    '  vec2 rough = samples1.xy + turn * samples2.xy * 0.86 + fine.xy * 0.51;',
+    '  float microfacets = 0.181 + 0.036 * samples0.w;',
+    '  vec2 grad = wind.xy + 0.872 * (samples0.xy * 0.398 + rough * microfacets);',
+    '  grad *= 1.0 - 0.82 * smoothstep(341.0, 1850.0, range);',
+    '  vec2 dye = samples1.zw + samples2.zw * 0.72 + fine.zw * 0.48;',
+    '  vec3 n = normalize(vec3(grad.x, 1.0, grad.y));',
+    '  vec3 reflected = reflect(-eye, n);',
+    '  float cosv = clamp(dot(eye, n), 0.0, 1.0);',
+    '  float grazing = 1.0 - cosv;',
+    '  float fresnel = 0.02 + 0.98 * pow(grazing, 5.0);',
+    '',
+    '  // cuerpo del agua',
+    '  vec3 sea = uDeep;',
+    '  float distort = dot(samples0.zw, vec2(0.7, 1.0)) + 0.563 * dye.x;',
+    '  sea *= 0.90 + 0.30 * distort + 0.45 * wind.z;',
+    '  float crest = smoothstep(0.045, 0.105, wind.z);',
+    '  sea += uScatter * crest * (0.30 + 0.55 * max(dot(n, uSunDir), 0.0));',
+    '',
+    '  // reflejo del cielo',
+    '  vec3 rdir = vec3(reflected.x, max(reflected.y, 0.015), reflected.z);',
+    '  vec3 refl = skyBase(rdir);',
+    '  sea = mix(sea, refl, fresnel);',
+    '',
+    '  // sol: destellos sobre el oleaje',
+    '  float alignment = max(dot(reflected, uSunDir), 0.0);',
+    '  float sun = pow(alignment, 90.0) * 0.05 + pow(alignment, 600.0) * 0.14 + pow(alignment, 2600.0) * 1.9;',
+    '  float sparkle = smoothstep(0.50, 0.95, 0.5 + fine.w * 0.8 + samples2.w * 0.4);',
+    '  sun *= mix(0.35, 1.0, sparkle);',
+    '  sea += uSunTint * sun;',
+    '  // luna',
+    '  float mal = max(dot(reflected, uMoonDir), 0.0);',
+    '  sea += uMoonTint * (pow(mal, 60.0) * 0.10 + pow(mal, 700.0) * 2.0);',
+    '',
+    '  // espuma: apenas crestas empinadas, deshecha por ruido fino',
+    '  float steep = length(grad);',
+    '  float cap = smoothstep(0.125, 0.170, wind.z) * smoothstep(0.55, 1.00, steep);',
+    '  float fnoise = fine.w * 0.55 + samples2.w * 0.35 + dye.x * 0.20;',
+    '  float foam = cap * smoothstep(0.02, 0.24, fnoise) * smoothstep(45.0, 8.0, range);',
+    '  vec3 foamCol = vec3(0.80, 0.88, 0.90) * (0.30 + 0.95 * uSunTint);',
+    '  sea = mix(sea, foamCol, foam * 0.30);',
+    '',
+    '  // niebla hacia el horizonte con el color del cielo en esa dirección',
+    '  vec3 hdir = normalize(vec3(-eye.x, 0.012, -eye.z));',
+    '  vec3 haze = skyBase(hdir);',
+    '  sea = mix(sea, haze, smoothstep(440.0, 5400.0, range) * 0.90);',
+    '',
+    '  sea = aces(sea);',
+    '  fragColor = vec4(pow(sea, vec3(1.0 / 2.2)), 1.0);',
+    '}'
+  ].join('\n');
+
+  var dbg = { logs: [] };
+  function makeProgram(vs, fs, name) {
+    var p = gl.createProgram();
+    var s1 = gl.createShader(gl.VERTEX_SHADER);
+    gl.shaderSource(s1, vs); gl.compileShader(s1);
+    if (!gl.getShaderParameter(s1, gl.COMPILE_STATUS)) dbg.logs.push(name + ' VS: ' + gl.getShaderInfoLog(s1));
+    var s2 = gl.createShader(gl.FRAGMENT_SHADER);
+    gl.shaderSource(s2, fs); gl.compileShader(s2);
+    if (!gl.getShaderParameter(s2, gl.COMPILE_STATUS)) dbg.logs.push(name + ' FS: ' + gl.getShaderInfoLog(s2));
+    gl.attachShader(p, s1); gl.attachShader(p, s2); gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) dbg.logs.push(name + ' LINK: ' + gl.getProgramInfoLog(p));
+    return p;
+  }
+  window.__dbg = dbg;
+  var skyProg = makeProgram(fullscreenVs, skyFsSrc, 'sky');
+  var compProg = makeProgram(fullscreenVs, compFsSrc, 'comp');
+  var waterProg = makeProgram(vsSrc, fsSrc, 'water');
+
+  // ===================== malla 287x287 no uniforme =====================
+  var N = 287, HALF = 143;
+  function nu(a) {
+    var r = Math.abs(a);
+    return Math.sign(a) * (r * 0.229 + Math.pow(r / 143, 3) * 43 + Math.pow(r / 143, 7) * 213 + Math.pow(r / 143, 22) * 12205);
+  }
+  var pos = new Float32Array(N * N * 3), k = 0;
+  for (var a = 0; a < N; a++) {
+    for (var r = 0; r < N; r++) {
+      pos[k++] = nu(r - HALF); pos[k++] = 0.221; pos[k++] = nu(a - HALF);
+    }
+  }
+  var idx = new Uint32Array((N - 1) * (N - 1) * 6), q = 0;
+  for (var a2 = 0; a2 < N - 1; a2++) {
+    for (var r2 = 0; r2 < N - 1; r2++) {
+      var i0 = a2 * N + r2, i1 = i0 + 1, i2 = i0 + N, i3 = i2 + 1;
+      idx[q++] = i0; idx[q++] = i1; idx[q++] = i2;
+      idx[q++] = i1; idx[q++] = i3; idx[q++] = i2;
+    }
+  }
+  var vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  var vbo = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+  gl.bufferData(gl.ARRAY_BUFFER, pos, gl.STATIC_DRAW);
+  var locPos = gl.getAttribLocation(waterProg, 'position');
+  gl.enableVertexAttribArray(locPos);
+  gl.vertexAttribPointer(locPos, 3, gl.FLOAT, false, 0, 0);
+  var ibo = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
+  gl.bindVertexArray(null);
+  var emptyVao = gl.createVertexArray();
+
+  // ===================== textura de oleaje procedural (512², tileable) =====================
+  var TS = 512;
+  function hash2(x, y, s) {
+    var n = Math.sin(x * 127.1 + y * 311.7 + s * 74.7) * 43758.5453;
+    return n - Math.floor(n);
+  }
+  function vnoise(x, y, per, seed) {
+    var xi = Math.floor(x), yi = Math.floor(y);
+    var fx = x - xi, fy = y - yi;
+    fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy);
+    var x0 = ((xi % per) + per) % per, y0 = ((yi % per) + per) % per;
+    var x1 = (x0 + 1) % per, y1 = (y0 + 1) % per;
+    var a = hash2(x0, y0, seed), b = hash2(x1, y0, seed);
+    var c = hash2(x0, y1, seed), d = hash2(x1, y1, seed);
+    return (a + (b - a) * fx) * (1 - fy) + (c + (d - c) * fx) * fy;
+  }
+  function fbm(u, v, base, oct, seed) {
+    var sum = 0, amp = 0.5, norm = 0, f = base;
+    for (var i = 0; i < oct; i++) {
+      sum += amp * (vnoise(u * f, v * f, f, seed + i * 17.3) - 0.5);
+      norm += amp; amp *= 0.5; f *= 2;
+    }
+    return sum / norm;
+  }
+  function stdNorm(arr) {
+    var i, n = arr.length, m = 0;
+    for (i = 0; i < n; i++) m += arr[i];
+    m /= n;
+    var v = 0;
+    for (i = 0; i < n; i++) v += (arr[i] - m) * (arr[i] - m);
+    var s = Math.sqrt(v / n) || 1, k = 0.175 / s;
+    for (i = 0; i < n; i++) arr[i] = (arr[i] - m) * k;
+    return arr;
+  }
+  function fbmField(base, oct, seed) {
+    var f = new Float32Array(TS * TS), x, y;
+    for (y = 0; y < TS; y++) for (x = 0; x < TS; x++) f[y * TS + x] = fbm(x / TS, y / TS, base, oct, seed);
+    return stdNorm(f);
+  }
+  function clamp1(v) { return v > 0.395 ? 0.395 : (v < -0.395 ? -0.395 : v); }
+  function makeRipples() {
+    var hgt = fbmField(30, 4, 1.0), x, y;
+    var gx = new Float32Array(TS * TS), gy = new Float32Array(TS * TS);
+    for (y = 0; y < TS; y++) {
+      var ym = ((y - 1 + TS) % TS) * TS, yp = ((y + 1) % TS) * TS;
+      for (x = 0; x < TS; x++) {
+        var xm = (x - 1 + TS) % TS, xp = (x + 1) % TS;
+        gx[y * TS + x] = hgt[y * TS + xp] - hgt[y * TS + xm];
+        gy[y * TS + x] = hgt[yp + x] - hgt[ym + x];
+      }
+    }
+    stdNorm(gx); stdNorm(gy);
+    var nb = fbmField(55, 3, 71.0);
+    var nw = fbmField(20, 3, 143.0);
+    var data = new Uint8Array(TS * TS * 4);
+    for (y = 0; y < TS; y++) {
+      for (x = 0; x < TS; x++) {
+        var i = y * TS + x, o = i * 4;
+        data[o]     = Math.round(127.5 + clamp1(gx[i]) * 255);
+        data[o + 1] = Math.round(127.5 + clamp1(gy[i]) * 255);
+        data[o + 2] = Math.round(127.5 + clamp1(nb[i]) * 255);
+        data[o + 3] = Math.round(127.5 + clamp1(nw[i]) * 255);
+      }
+    }
+    return data;
+  }
+  var rippleTex = gl.createTexture();
+  var t0gen = performance.now();
+  var rippleData = makeRipples();
+  gl.bindTexture(gl.TEXTURE_2D, rippleTex);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, TS, TS, 0, gl.RGBA, gl.UNSIGNED_BYTE, rippleData);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  var aniso = gl.getExtension('EXT_texture_filter_anisotropic') || gl.getExtension('WEBKIT_EXT_texture_filter_anisotropic');
+  if (aniso) gl.texParameterf(gl.TEXTURE_2D, aniso.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(4, gl.getParameter(aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT)));
+
+  // ===================== ruido 3D (Perlin-Worley) y mapa de clima =====================
+  function ih(x, y, z, s) {
+    var h = Math.imul(x | 0, 374761393) ^ Math.imul(y | 0, 668265263) ^ Math.imul(z | 0, 1245117853) ^ Math.imul(s | 0, 1274126177);
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    h ^= h >>> 16;
+    return (h >>> 0) / 4294967296;
+  }
+  function vn3(x, y, z, per, s) {
+    var xi = Math.floor(x), yi = Math.floor(y), zi = Math.floor(z);
+    var fx = x - xi, fy = y - yi, fz = z - zi;
+    fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy); fz = fz * fz * (3 - 2 * fz);
+    var x0 = ((xi % per) + per) % per, x1 = (x0 + 1) % per;
+    var y0 = ((yi % per) + per) % per, y1 = (y0 + 1) % per;
+    var z0 = ((zi % per) + per) % per, z1 = (z0 + 1) % per;
+    var c00 = ih(x0, y0, z0, s), c10 = ih(x1, y0, z0, s), c01 = ih(x0, y1, z0, s), c11 = ih(x1, y1, z0, s);
+    var c001 = ih(x0, y0, z1, s), c101 = ih(x1, y0, z1, s), c011 = ih(x0, y1, z1, s), c111 = ih(x1, y1, z1, s);
+    var a = c00 + (c10 - c00) * fx, b = c01 + (c11 - c01) * fx;
+    var c = c001 + (c101 - c001) * fx, d = c011 + (c111 - c011) * fx;
+    var e = a + (b - a) * fy, f = c + (d - c) * fy;
+    return e + (f - e) * fz;
+  }
+  function worley3(x, y, z, cells, s) {
+    var xi = Math.floor(x), yi = Math.floor(y), zi = Math.floor(z);
+    var md = 1e9, dx, dy, dz;
+    for (dz = -1; dz <= 1; dz++) {
+      for (dy = -1; dy <= 1; dy++) {
+        for (dx = -1; dx <= 1; dx++) {
+          var cx = xi + dx, cy = yi + dy, cz = zi + dz;
+          var wx = ((cx % cells) + cells) % cells, wy = ((cy % cells) + cells) % cells, wz = ((cz % cells) + cells) % cells;
+          var px = cx + ih(wx, wy, wz, s), py = cy + ih(wx, wy, wz, s + 1), pz = cz + ih(wx, wy, wz, s + 2);
+          var ex = px - x, ey = py - y, ez = pz - z;
+          var dd = ex * ex + ey * ey + ez * ez;
+          if (dd < md) md = dd;
+        }
+      }
+    }
+    return Math.sqrt(md);
+  }
+  var NS = 48;
+  function makeNoise3D() {
+    var n = NS, data = new Uint8Array(n * n * n * 4), o = 0;
+    for (var z = 0; z < n; z++) {
+      var wz = z / n;
+      for (var y = 0; y < n; y++) {
+        var wy = y / n;
+        for (var x = 0; x < n; x++) {
+          var wx = x / n;
+          var perlin = 0, amp = 0.5, f = 4, tot = 0, oc;
+          for (oc = 0; oc < 4; oc++) {
+            perlin += amp * vn3(wx * f, wy * f, wz * f, f, oc * 71);
+            tot += amp; amp *= 0.5; f *= 2;
+          }
+          perlin /= tot;
+          var w1 = 1 - Math.min(1, worley3(wx * 5, wy * 5, wz * 5, 5, 13));
+          var w2 = 1 - Math.min(1, worley3(wx * 11, wy * 11, wz * 11, 11, 57));
+          var pw = w1 + (1 - w1) * perlin * 0.9;
+          data[o++] = Math.max(0, Math.min(255, Math.round(pw * 255)));
+          data[o++] = Math.max(0, Math.min(255, Math.round(w2 * 255)));
+          data[o++] = Math.max(0, Math.min(255, Math.round(perlin * 255)));
+          data[o++] = 255;
+        }
+      }
+    }
+    return data;
+  }
+  var WT = 256;
+  function makeWeather() {
+    var data = new Uint8Array(WT * WT * 4), x, y;
+    for (y = 0; y < WT; y++) {
+      for (x = 0; x < WT; x++) {
+        var o = (y * WT + x) * 4;
+        var a = fbm(x / WT, y / WT, 3, 5, 5.0);
+        var b = fbm(x / WT, y / WT, 6, 4, 23.0);
+        var c = fbm(x / WT, y / WT, 13, 3, 91.0);
+        data[o]     = Math.round(Math.min(1, Math.max(0, 0.5 + a * 3.0)) * 255);
+        data[o + 1] = Math.round(Math.min(1, Math.max(0, 0.5 + b * 2.0)) * 255);
+        data[o + 2] = Math.round(Math.min(1, Math.max(0, 0.5 + c * 2.0)) * 255);
+        data[o + 3] = 255;
+      }
+    }
+    return data;
+  }
+  // ===================== nubes: panoramas volumétricos horneados offline =====================
+  var PANO_HOURS = [7.0, 13.0, 18.2, 23.0];
+  var PANO_FILES = ['pano_7.webp', 'pano_13.webp', 'pano_18.webp', 'pano_23.webp'];
+  var EL_MAX_PANO = 55 * Math.PI / 180;
+  var panoTex = [], panoReady = 0;
+  var panoA = 1, panoB = 1, panoMix = 0;
+  function loadPano(i) {
+    var img = new Image();
+    img.onload = function () {
+      var t = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, t);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+      gl.generateMipmap(gl.TEXTURE_2D);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      panoTex[i] = t; panoReady++;
+    };
+    img.src = PANO_FILES[i];
+  }
+  for (var pi = 0; pi < PANO_FILES.length; pi++) loadPano(pi);
+  function panoWeights(h) {
+    var n = PANO_HOURS.length, i;
+    if (h < PANO_HOURS[0]) {
+      return [n - 1, 0, (h + 24 - PANO_HOURS[n - 1]) / (24 - PANO_HOURS[n - 1] + PANO_HOURS[0])];
+    }
+    for (i = 0; i < n - 1; i++) {
+      if (h <= PANO_HOURS[i + 1]) {
+        return [i, i + 1, (h - PANO_HOURS[i]) / (PANO_HOURS[i + 1] - PANO_HOURS[i])];
+      }
+    }
+    return [n - 1, 0, (h - PANO_HOURS[n - 1]) / (24 - PANO_HOURS[n - 1] + PANO_HOURS[0])];
+  }
+  var genMs = Math.round(performance.now() - t0gen);
+
+  // ===================== utilidades =====================
+  function norm(v) { var l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0] / l, v[1] / l, v[2] / l]; }
+  function cross(a, b) { return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]; }
+  function dot(a, b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+  function lookAt(eye, dir, up) {
+    var f = norm(dir), s = norm(cross(f, up)), u = cross(s, f);
+    return new Float32Array([
+      s[0], u[0], -f[0], 0,
+      s[1], u[1], -f[1], 0,
+      s[2], u[2], -f[2], 0,
+      -dot(s, eye), -dot(u, eye), dot(f, eye), 1
+    ]);
+  }
+  function perspective(fovy, aspect, near, far) {
+    var f = 1 / Math.tan(fovy / 2), nf = 1 / (near - far);
+    return new Float32Array([
+      f / aspect, 0, 0, 0,
+      0, f, 0, 0,
+      0, 0, (far + near) * nf, -1,
+      0, 0, 2 * far * near * nf, 0
+    ]);
+  }
+  function mul(a, b) {
+    var o = new Float32Array(16);
+    for (var c = 0; c < 4; c++) for (var r = 0; r < 4; r++)
+      o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+    return o;
+  }
+  function ss(a, b, x) { x = Math.min(1, Math.max(0, (x - a) / (b - a))); return x * x * (3 - 2 * x); }
+  function mixv(a, b, t) { return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]; }
+  function mulv(a, s) { return [a[0] * s, a[1] * s, a[2] * s]; }
+  function addv(a, b) { return [a[0] + b[0], a[1] + b[1], a[2] + b[2]]; }
+
+  // ===================== entorno según la hora =====================
+  var MOON_DIR = norm([0.32, 0.38, -0.87]);
+  var EYE = [0, 3.02, 0];
+  var env = {};
+  function computeEnv(hour) {
+    var ang = Math.PI * (hour - 6) / 12;
+    var el = Math.sin(ang) * 1.02;
+    var az = ((hour - 12) / 12) * Math.PI * 1.05;
+    var sun = [Math.sin(az) * Math.cos(el), Math.sin(el), -Math.cos(az) * Math.cos(el)];
+    var sinE = sun[1];
+    var wDay = ss(0.04, 0.34, sinE);
+    var wNight = 1 - ss(-0.10, 0.02, sinE);
+    var wSet = Math.max(0, 1 - wDay - wNight);
+
+    var zen = addv(addv(mulv([0.050, 0.165, 0.460], wDay), mulv([0.030, 0.050, 0.185], wSet)), mulv([0.0016, 0.0032, 0.010], wNight));
+    var hor = addv(addv(mulv([0.380, 0.560, 0.790], wDay), mulv([0.500, 0.210, 0.090], wSet)), mulv([0.008, 0.014, 0.030], wNight));
+
+    var sunTint = mixv([1.0, 0.36, 0.10], [1.0, 0.76, 0.50], ss(0.0, 0.25, sinE));
+    sunTint = mixv(sunTint, [1.0, 0.97, 0.90], ss(0.20, 0.55, sinE));
+    var sunI = ss(-0.03, 0.18, sinE);
+    var sunCol = mulv(sunTint, sunI);
+    var face = mixv([1.0, 0.45, 0.15], [1.0, 0.98, 0.92], ss(0.0, 0.30, sinE));
+    var sunFace = mulv(face, 42.0 * sunI);
+    var moonTint = mulv([0.55, 0.68, 0.95], 0.26 * wNight);
+    var lowSun = (1 - ss(0.05, 0.40, sinE)) * (1 - wNight);
+
+    var deep = addv(addv(mulv([0.0018, 0.020, 0.045], wDay), mulv([0.0030, 0.010, 0.022], wSet)), mulv([0.0004, 0.0008, 0.0018], wNight));
+    var scat = addv(addv(mulv([0.006, 0.040, 0.042], wDay), mulv([0.012, 0.028, 0.026], wSet)), mulv([0.0005, 0.001, 0.0015], wNight));
+
+    env = {
+      sunDir: sun, sunTint: sunCol, sunFace: sunFace, moonTint: moonTint,
+      zenith: zen, horizon: hor, nightF: wNight, lowSun: lowSun,
+      deep: deep, scatter: scat
+    };
+  }
+
+  // ===================== uniforms =====================
+  function locs(prog, names) {
+    var o = {};
+    for (var i = 0; i < names.length; i++) o[names[i]] = gl.getUniformLocation(prog, names[i]);
+    return o;
+  }
+  var envNames = ['uCamPos', 'uSunDir', 'uSunTint', 'uSunFace', 'uMoonDir', 'uMoonTint', 'uZenith', 'uHorizon', 'uNightF', 'uLowSun', 'uTime'];
+  var camNames = ['uRight', 'uUp', 'uFwd', 'uTan'];
+  var sku = locs(skyProg, envNames.concat(camNames));
+  var cpu = locs(compProg, camNames.concat(['uPanoA', 'uPanoB', 'uMix', 'uElMax', 'uHazeLin']));
+  var wau = locs(waterProg, envNames.concat(['uViewProj', 'ripples', 'uDeep', 'uScatter']));
+  gl.useProgram(waterProg); if (wau.ripples) gl.uniform1i(wau.ripples, 0);
+  gl.useProgram(compProg);
+  if (cpu.uPanoA) gl.uniform1i(cpu.uPanoA, 3);
+  if (cpu.uPanoB) gl.uniform1i(cpu.uPanoB, 4);
+
+  // ===================== cámara y gestos =====================
+  var yaw = 0, pitch = 0.345, fov = 60 * Math.PI / 180;
+  var PITCH_MIN = -0.28, PITCH_MAX = 0.95, FOV_MIN = 0.62, FOV_MAX = 1.35;
+  var vYaw = 0, vPitch = 0;
+  var right = [1, 0, 0], upV = [0, 1, 0], fwd = [0, 0, -1], viewProj;
+
+  var dpr = Math.min(window.devicePixelRatio || 1, 2);
+  function resize() {
+    var w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
+    var h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    var aspect = canvas.width / canvas.height;
+    var proj = perspective(fov, aspect, 0.1, 30000);
+    var cp = Math.cos(pitch);
+    fwd = [Math.sin(yaw) * cp, -Math.sin(pitch), -Math.cos(yaw) * cp];
+    var view = lookAt(EYE, fwd, [0, 1, 0]);
+    viewProj = mul(proj, view);
+    right = norm(cross(fwd, [0, 1, 0]));
+    upV = cross(right, fwd);
+  }
+  window.addEventListener('resize', resize, { passive: true });
+  window.addEventListener('orientationchange', function () { setTimeout(resize, 250); }, { passive: true });
+
+  var ptrs = {}, nPtr = 0, lastX = 0, lastY = 0, pinch0 = 0, fov0 = 0;
+  function onDown(ev) {
+    if (canvas.setPointerCapture) { try { canvas.setPointerCapture(ev.pointerId); } catch (e) {} }
+    ptrs[ev.pointerId] = { x: ev.clientX, y: ev.clientY };
+    nPtr = Object.keys(ptrs).length;
+    lastX = ev.clientX; lastY = ev.clientY;
+    vYaw = 0; vPitch = 0;
+    if (nPtr === 2) {
+      var ks = Object.keys(ptrs);
+      var p0 = ptrs[ks[0]], p1 = ptrs[ks[1]];
+      pinch0 = Math.hypot(p1.x - p0.x, p1.y - p0.y); fov0 = fov;
+    }
+  }
+  function onMove(ev) {
+    if (!ptrs[ev.pointerId]) return;
+    ptrs[ev.pointerId].x = ev.clientX; ptrs[ev.pointerId].y = ev.clientY;
+    var ks = Object.keys(ptrs);
+    if (ks.length === 2) {
+      var p0 = ptrs[ks[0]], p1 = ptrs[ks[1]];
+      var d = Math.hypot(p1.x - p0.x, p1.y - p0.y);
+      if (pinch0 > 1) fov = Math.max(FOV_MIN, Math.min(FOV_MAX, fov0 * (pinch0 / Math.max(1, d))));
+      return;
+    }
+    var dx = ev.clientX - lastX, dy = ev.clientY - lastY;
+    lastX = ev.clientX; lastY = ev.clientY;
+    // la escena sigue al dedo: arrastrar a la derecha gira la vista a la derecha, arrastrar hacia abajo mira hacia arriba
+    yaw += dx * 0.0055;
+    pitch -= dy * 0.0045;
+    pitch = Math.max(PITCH_MIN, Math.min(PITCH_MAX, pitch));
+    vYaw = dx * 0.0055; vPitch = -dy * 0.0045;
+  }
+  function onUp(ev) {
+    delete ptrs[ev.pointerId];
+    nPtr = Object.keys(ptrs).length;
+    if (nPtr < 2) pinch0 = 0;
+  }
+  canvas.addEventListener('pointerdown', onDown);
+  canvas.addEventListener('pointermove', onMove);
+  canvas.addEventListener('pointerup', onUp);
+  canvas.addEventListener('pointercancel', onUp);
+  canvas.addEventListener('wheel', function (ev) {
+    ev.preventDefault();
+    fov = Math.max(FOV_MIN, Math.min(FOV_MAX, fov * (ev.deltaY > 0 ? 1.06 : 0.94)));
+  }, { passive: false });
+
+  // ===================== control de hora =====================
+  var slider = document.getElementById('tiempo');
+  var label = document.getElementById('hora');
+  var hour = 13;
+  function applyHour(h) {
+    var pw = panoWeights(h); panoA = pw[0]; panoB = pw[1]; panoMix = pw[2];
+    hour = ((h % 24) + 24) % 24;
+    computeEnv(hour);
+    var hh = Math.floor(hour), mm = Math.floor((hour - hh) * 60);
+    label.textContent = (hh < 10 ? '0' : '') + hh + ':' + (mm < 10 ? '0' : '') + mm;
+  }
+  slider.addEventListener('input', function () { applyHour(parseFloat(slider.value)); });
+  applyHour(hour);
+
+  gl.enable(gl.DEPTH_TEST);
+  gl.depthFunc(gl.LEQUAL);
+  gl.disable(gl.CULL_FACE);
+
+  var last = performance.now(), time = 0;
+  function setEnv(uniforms) {
+    gl.uniform3fv(uniforms.uCamPos, EYE);
+    gl.uniform3fv(uniforms.uSunDir, env.sunDir);
+    gl.uniform3fv(uniforms.uSunTint, env.sunTint);
+    gl.uniform3fv(uniforms.uSunFace, env.sunFace);
+    gl.uniform3fv(uniforms.uMoonDir, MOON_DIR);
+    gl.uniform3fv(uniforms.uMoonTint, env.moonTint);
+    gl.uniform3fv(uniforms.uZenith, env.zenith);
+    gl.uniform3fv(uniforms.uHorizon, env.horizon);
+    gl.uniform1f(uniforms.uNightF, env.nightF);
+    gl.uniform1f(uniforms.uLowSun, env.lowSun);
+    gl.uniform1f(uniforms.uTime, time);
+  }
+  function setCam(uniforms) {
+    gl.uniform3fv(uniforms.uRight, right);
+    gl.uniform3fv(uniforms.uUp, upV);
+    gl.uniform3fv(uniforms.uFwd, fwd);
+    var tanY = Math.tan(fov / 2), aspect = canvas.width / canvas.height;
+    gl.uniform2f(uniforms.uTan, tanY * aspect, tanY);
+  }
+
+  function frame(now) {
+    var dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    time += dt;
+    if (nPtr === 0) {
+      yaw += vYaw; pitch += vPitch;
+      pitch = Math.max(PITCH_MIN, Math.min(PITCH_MAX, pitch));
+      vYaw *= 0.92; vPitch *= 0.92;
+      if (Math.abs(vYaw) < 1e-5) vYaw = 0;
+      if (Math.abs(vPitch) < 1e-5) vPitch = 0;
+    }
+    resize();
+    var tanY = Math.tan(fov / 2), aspect = canvas.width / canvas.height;
+
+    // 1) cielo de fondo
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.disable(gl.DEPTH_TEST);
+    gl.depthMask(false);
+    gl.disable(gl.BLEND);
+    gl.clearColor(0, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.useProgram(skyProg);
+    setEnv(sku);
+    gl.uniform3fv(sku.uRight, right);
+    gl.uniform3fv(sku.uUp, upV);
+    gl.uniform3fv(sku.uFwd, fwd);
+    gl.uniform2f(sku.uTan, tanY * aspect, tanY);
+    gl.bindVertexArray(emptyVao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // 2) componer nubes (panorama volumétrico horneado) sobre el cielo
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(compProg);
+    gl.uniform3fv(cpu.uRight, right);
+    gl.uniform3fv(cpu.uUp, upV);
+    gl.uniform3fv(cpu.uFwd, fwd);
+    gl.uniform2f(cpu.uTan, tanY * aspect, tanY);
+    gl.uniform1f(cpu.uMix, panoMix);
+    gl.uniform1f(cpu.uElMax, EL_MAX_PANO);
+    gl.uniform3fv(cpu.uHazeLin, env.horizon);
+    if (panoReady >= 4) {
+      gl.activeTexture(gl.TEXTURE3);
+      gl.bindTexture(gl.TEXTURE_2D, panoTex[panoA]);
+      gl.activeTexture(gl.TEXTURE4);
+      gl.bindTexture(gl.TEXTURE_2D, panoTex[panoB]);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+    gl.disable(gl.BLEND);
+
+    // 4) mar
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthMask(true);
+    gl.useProgram(waterProg);
+    gl.uniformMatrix4fv(wau.uViewProj, false, viewProj);
+    setEnv(wau);
+    gl.uniform3fv(wau.uDeep, env.deep);
+    gl.uniform3fv(wau.uScatter, env.scatter);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, rippleTex);
+    gl.bindVertexArray(vao);
+    gl.drawElements(gl.TRIANGLES, idx.length, gl.UNSIGNED_INT, 0);
+    gl.bindVertexArray(null);
+    requestAnimationFrame(frame);
+  }
+  window.__mar = {
+    genMs: genMs, data: rippleData, panoReady: function () { return panoReady; },
+    setHour: function (h) { slider.value = h; applyHour(h); },
+    setView: function (y, pt, f) { yaw = y; pitch = pt; fov = f; },
+
+    get yaw() { return yaw; }, get pitch() { return pitch; }, get fov() { return fov; }, get hour() { return hour; }
+  };
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
